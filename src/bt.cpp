@@ -529,11 +529,11 @@ static uint16_t idle_disconnect_timeout_minutes = DEFAULT_IDLE_DISCONNECT_TIMEOU
 // On without the app, which only re-sends the user's choice on connect.
 static bool dock_power_off_enabled = true;
 static ds5::dock_power_off::State dock_power_off_state{};
-static uint8_t saved_lightbar_red = 0xff;
-static uint8_t saved_lightbar_green = 0xd7;
+static uint8_t saved_lightbar_red = 0x00;
+static uint8_t saved_lightbar_green = 0x00;
 static uint8_t saved_lightbar_blue = 0x00;
-static uint8_t saved_lightbar_brightness = 100;
-static bool player_led_enabled = true;
+static uint8_t saved_lightbar_brightness = 0;
+static bool player_led_enabled = false;
 static bool lightbar_restore_enabled = true;
 static bool lightbar_restore_pending = false;
 static uint32_t lightbar_restore_at_us = 0;
@@ -4304,7 +4304,7 @@ static void finish_hid_session_if_ready() {
     DS5_LOG("Init DualSense\n");
     init_feature();
     reset_lightbar_setup();
-    bt_set_lightbar_color(0x00, 0x00, 0xff, 100);
+    bt_set_lightbar_color(0x00, 0x00, 0x00, 0);
     bt_schedule_lightbar_restore(250);
 }
 
@@ -4740,12 +4740,55 @@ static bool dualsense_output_transport_report(Packet const &packet) {
         || report_id == 0x39;
 }
 
+static bool enforce_controller_leds_off(uint8_t *report, uint16_t report_len) {
+    uint8_t *payload = nullptr;
+    if (report == nullptr) {
+        return false;
+    }
+    if (report[0] == DS_OUTPUT_REPORT_BT
+        && report_len >= 3 + DS_OUTPUT_REPORT_COMMON_SIZE
+        && report[2] == DS_OUTPUT_TAG) {
+        payload = report + 3;
+    } else if (report[0] == 0x36
+        && report_len >= 13 + DS_OUTPUT_REPORT_COMMON_SIZE) {
+        payload = report + 13;
+    } else {
+        return false;
+    }
+
+    if ((payload[OUTPUT_PAYLOAD_VALID_FLAG2_OFFSET]
+            & DS_OUTPUT_VALID_FLAG2_LIGHTBAR_SETUP_CONTROL_ENABLE) != 0) {
+        payload[41] = DS_OUTPUT_LIGHTBAR_SETUP_LIGHT_OUT;
+        if (payload[OUTPUT_PAYLOAD_VALID_FLAG0_OFFSET] == 0
+            && payload[OUTPUT_PAYLOAD_VALID_FLAG1_OFFSET] == 0) {
+            return true;
+        }
+    }
+
+    payload[OUTPUT_PAYLOAD_VALID_FLAG1_OFFSET] = static_cast<uint8_t>(
+        (payload[OUTPUT_PAYLOAD_VALID_FLAG1_OFFSET]
+            & static_cast<uint8_t>(~DS_OUTPUT_VALID_FLAG1_RELEASE_LEDS))
+        | DS_OUTPUT_VALID_FLAG1_LIGHTBAR_CONTROL_ENABLE
+        | DS_OUTPUT_VALID_FLAG1_PLAYER_INDICATOR_CONTROL_ENABLE
+    );
+    payload[OUTPUT_PAYLOAD_LED_BRIGHTNESS_OFFSET] = 0x02;
+    payload[OUTPUT_PAYLOAD_PLAYER_LEDS_OFFSET] = 0x00;
+    payload[OUTPUT_PAYLOAD_LIGHTBAR_RED_OFFSET] = 0x00;
+    payload[OUTPUT_PAYLOAD_LIGHTBAR_GREEN_OFFSET] = 0x00;
+    payload[OUTPUT_PAYLOAD_LIGHTBAR_BLUE_OFFSET] = 0x00;
+    return true;
+}
+
 static bool prepare_interrupt_output_packet_for_send(output_send_packet &packet) {
-    if (!dualsense_output_transport_report(packet)) {
+    if (packet.data.size() <= 2) {
         return true;
     }
     uint8_t *report = packet.data.data() + 1;
     const uint16_t report_len = static_cast<uint16_t>(packet.data.size() - 1);
+    const bool leds_patched = enforce_controller_leds_off(report, report_len);
+    if (!dualsense_output_transport_report(packet)) {
+        return leds_patched ? fill_output_report_checksum(report, report_len) : true;
+    }
     report[1] = static_cast<uint8_t>((state_report_seq & 0x0f) << 4);
     return fill_output_report_checksum(report, report_len);
 }
